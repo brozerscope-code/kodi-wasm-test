@@ -1,0 +1,103 @@
+name: Kodi WASM - test navigateur (fichier synthetique)
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Recover successful build
+        uses: actions/download-artifact@v4
+        with:
+          name: kodi-wasm-prototype
+          run-id: 51970009113
+          github-token: ${{ github.token }}
+          path: kodi-browser-lab/site
+      - name: Verify binaries
+        run: cd kodi-browser-lab/site && sha256sum -c SHA256SUMS.txt
+      - name: Install browser test tools
+        run: |
+          npm install --no-audit --no-fund playwright@1.58.2
+          npx playwright install --with-deps chromium
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Create neutral video and launcher
+        run: |
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=480x270:rate=25' -f lavfi -i 'sine=frequency=440:sample_rate=48000' -t 25 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a ac3 -b:a 192k kodi-browser-lab/site/neutral-ac3.mkv
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          p = Path('kodi-browser-lab/site/index.html')
+          s = p.read_text()
+          needle = "kodi: { webApiProvider: 'browser' },"
+          assert needle in s
+          (p.parent/'test.html').write_text(s.replace(needle, "arguments: ['--debug', location.origin + '/neutral-ac3.mkv'],\n      " + needle, 1))
+          PYTHON
+      - name: Test Kodi in Chromium with local-only synthetic media
+        run: |
+          cat > kodi-browser-lab/run.cjs <<'TEST_SCRIPT'
+          const http=require('node:http'), fs=require('node:fs'), path=require('node:path');
+          const {chromium}=require('playwright');
+          const root=path.resolve('kodi-browser-lab/site'), seen=[], logs=[];
+          const mime={'.html':'text/html; charset=utf-8','.js':'application/javascript','.wasm':'application/wasm','.data':'application/octet-stream','.jpg':'image/jpeg','.mkv':'video/x-matroska'};
+          const server=http.createServer((req,res)=>{
+            try {
+              const p=decodeURIComponent(new URL(req.url,'http://127.0.0.1').pathname), f=path.resolve(root,'.'+p);
+              if(!f.startsWith(root+'/')||!['GET','HEAD'].includes(req.method)){res.writeHead(403);res.end();return;}
+              const size=fs.statSync(f).size,r=req.headers.range,m=r&&/^bytes=(\d+)-(\d*)$/.exec(r);
+              const a=m?Number(m[1]):0,b=m&&m[2]?Math.min(Number(m[2]),size-1):size-1;
+              if((r&&!m)||a>b){res.writeHead(416,{'Content-Range':'bytes */'+size});res.end();return;}
+              const status=m?206:200;
+              const headers={'Content-Type':mime[path.extname(f)]||'application/octet-stream','Content-Length':b-a+1,'Accept-Ranges':'bytes','Cross-Origin-Opener-Policy':'same-origin','Cross-Origin-Embedder-Policy':'require-corp','Cross-Origin-Resource-Policy':'same-origin','Cache-Control':'no-store'};
+              if(m)headers['Content-Range']='bytes '+a+'-'+b+'/'+size;
+              seen.push({path:p,method:req.method,range:r||'',status});
+              if(p.endsWith('.mkv')) console.log('MEDIA',JSON.stringify(seen.at(-1)));
+              res.writeHead(status,headers);if(req.method==='HEAD'){res.end();return;}
+              const stream=fs.createReadStream(f,{start:a,end:b});stream.pipe(res);res.on('close',()=>stream.destroy());
+            }catch(e){if(!res.headersSent)res.writeHead(404);res.end();}
+          });
+          (async()=>{
+            let browser;
+            try{
+              await new Promise(r=>server.listen(0,'127.0.0.1',r));
+              const origin='http://127.0.0.1:'+server.address().port;
+              browser=await chromium.launch({headless:true,args:['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-background-networking']});
+              const context=await browser.newContext({viewport:{width:960,height:540},serviceWorkers:'block'});
+              await context.route('**/*',route=>route.request().url().startsWith(origin+'/')||/^(blob|data):/.test(route.request().url())?route.continue():route.abort());
+              const page=await context.newPage();
+              page.on('console',m=>{const s=m.text();logs.push(m.type()+': '+s);if(/error|warn|abort|openfile|videoplayer|audio|decoder|neutral-ac3|failed/i.test(s)) console.log('KODI',m.type(),s.slice(0,350));});
+              page.on('pageerror',e=>{logs.push(e.message);console.log('PAGE ERROR',e.message)});
+              await page.goto(origin+'/test.html',{waitUntil:'domcontentloaded',timeout:30000});
+              console.log('CAPS',await page.evaluate(()=>({isolated:crossOriginIsolated,sharedArrayBuffer:typeof SharedArrayBuffer,webgl2:!!document.createElement('canvas').getContext('webgl2')})));
+              await page.mouse.click(480,270);
+              for(let i=0;i<20;i++){
+                await new Promise(r=>setTimeout(r,3000));
+                const state=await page.evaluate(()=>({splash:document.querySelector('#splash').className,status:document.querySelector('#statusText').textContent,video:[...document.querySelectorAll('video')].map(v=>({time:v.currentTime,ready:v.readyState,paused:v.paused}))}));
+                console.log('STATE',i,JSON.stringify(state));
+                if([2,5,10,14,19].includes(i)||state.splash.includes('error')) await page.screenshot({path:'kodi-browser-lab/screenshot-'+i+'.png'});
+                if(state.splash.includes('error'))break;
+              }
+              const media=seen.filter(x=>x.path.endsWith('.mkv'));
+              const firstFrame=await page.evaluate(()=>document.querySelector('#splash').classList.contains('hidden'));
+              console.log('RESULT',JSON.stringify({firstFrame,mediaRequests:media.length,partialResponses:media.filter(x=>x.status===206).length}));
+              if(!firstFrame||!media.length)process.exitCode=1;
+            }catch(e){console.error(e);process.exitCode=1;}finally{
+              fs.writeFileSync('kodi-browser-lab/logs.txt',logs.join('\n'));
+              fs.writeFileSync('kodi-browser-lab/requests.json',JSON.stringify(seen,null,2));
+              await browser?.close();server.closeAllConnections();server.close();
+            }
+          })();
+          TEST_SCRIPT
+          node kodi-browser-lab/run.cjs
+      - name: Save diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kodi-browser-diagnostic
+          path: |
+            kodi-browser-lab/screenshot-*.png
+            kodi-browser-lab/logs.txt
+            kodi-browser-lab/requests.json
+          if-no-files-found: warn
+          retention-days: 7
