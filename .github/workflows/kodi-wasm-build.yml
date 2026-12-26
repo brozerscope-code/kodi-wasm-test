@@ -1,0 +1,77 @@
+name: Kodi WASM - prototype de lecture
+
+# Manual only. Use in a dedicated repository with no credentials or private data.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    env:
+      KODI_COMMIT: 0c84cfd36000968bec182c2fbbc0cb53ce0a6b74
+      EMSDK_VERSION: '7.0.4'
+      BUILD_JOBS: '2'
+    steps:
+      - name: Install host tools
+        run: |
+          set -eo pipefail
+          brew install cmake autoconf automake libtool pkg-config gperf
+          df -h .
+      - name: Obtain official pinned source and toolchain
+        run: |
+          set -eo pipefail
+          git init kodi
+          git -C kodi remote add origin https://github.com/xbmc/xbmc.git
+          git -C kodi fetch --depth 1 origin "$KODI_COMMIT"
+          git -C kodi checkout --detach FETCH_HEAD
+          test "$(git -C kodi rev-parse HEAD)" = "$KODI_COMMIT"
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git emsdk
+          (cd emsdk; ./emsdk install "$EMSDK_VERSION"; ./emsdk activate "$EMSDK_VERSION")
+      - name: Build WebAssembly dependencies
+        run: |
+          set -eo pipefail
+          source "$GITHUB_WORKSPACE/emsdk/emsdk_env.sh"
+          emcc --version
+          cd "$GITHUB_WORKSPACE/kodi/tools/depends"
+          ./bootstrap
+          ./configure --host=wasm32-unknown-emscripten --with-platform=wasm \
+            --prefix="$GITHUB_WORKSPACE/kodi-wasm-depends" --disable-debug
+          make -j"$BUILD_JOBS"
+      - name: Configure and build Kodi (development proxy disabled)
+        run: |
+          set -eo pipefail
+          source "$GITHUB_WORKSPACE/emsdk/emsdk_env.sh"
+          make -C kodi/tools/depends/target/cmakebuildsys \
+            BUILD_DIR="$GITHUB_WORKSPACE/kodi/build-wasm" \
+            CMAKE_EXTRA_ARGUMENTS='-DENABLE_WASM_DEV_PROXY=OFF'
+          grep -q '^ENABLE_WASM_DEV_PROXY:BOOL=OFF$' kodi/build-wasm/CMakeCache.txt
+          make -C kodi/build-wasm -j"$BUILD_JOBS"
+          make -C kodi/build-wasm package
+      - name: Verify and package actual browser binaries
+        run: |
+          set -eo pipefail
+          bundle="$GITHUB_WORKSPACE/kodi/build-wasm/wasm_packaging"
+          for f in index.html kodi.js kodi.wasm kodi.data audio_worklet_processor.js; do
+            test -s "$bundle/$f"
+          done
+          python3 -c 'from pathlib import Path; import sys; assert Path(sys.argv[1]).open("rb").read(4) == b"\x00asm"' "$bundle/kodi.wasm"
+          cp kodi/LICENSE.md "$bundle/"
+          cp -R kodi/LICENSES "$bundle/"
+          printf 'Official source: https://github.com/xbmc/xbmc/tree/%s\nEmscripten: %s\nDevelopment proxy: OFF\n' "$KODI_COMMIT" "$EMSDK_VERSION" > "$bundle/BUILD-INFO.txt"
+          (cd "$bundle"; shasum -a 256 kodi.js kodi.wasm kodi.data audio_worklet_processor.js > SHA256SUMS.txt)
+          du -sh "$bundle"
+      - name: Save browser build
+        uses: actions/upload-artifact@v4
+        with:
+          name: kodi-wasm-prototype
+          path: kodi/build-wasm/wasm_packaging/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
